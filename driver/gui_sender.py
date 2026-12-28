@@ -23,6 +23,11 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable
 
+if __package__:
+    from .gui_priority import GuiPriority
+else:
+    from gui_priority import GuiPriority
+
 LOG = logging.getLogger('wechat_driver.gui')
 _BJ_TZ = timezone(timedelta(hours=8))
 
@@ -127,8 +132,6 @@ def select_dropdown_row(tsv: str, chat_name: str, is_group: bool,
                                                        min(word[0] for word in words)))
     allowed = {'群聊'} if is_group else {'联系人', '最常使用', '功能'}
     section = None
-    allowed_section_bottom = None
-    allowed_labels: list[str] = []
     matches = []
     avatar_cutoff = round(60 * scale)
     for words in ordered:
@@ -137,14 +140,11 @@ def select_dropdown_row(tsv: str, chat_name: str, is_group: bool,
         section_label = normalize_header(label).rstrip(':：')
         if section_label in SECTION_NAMES or section_label.startswith('搜索网络结果'):
             section = section_label
-            if section in allowed and allowed_section_bottom is None:
-                allowed_section_bottom = max(word[1] + word[3] for word in words)
             continue
         if section not in allowed:
             continue
         text_words = [word for word in words if word[0] >= avatar_cutoff]
         text_label = _compact_header(''.join(word[4] for word in text_words)) if text_words else ''
-        allowed_labels.append(text_label or label)
         matched_words = None
         if _headers_match(label, chat_name, is_group):
             matched_words = words
@@ -159,17 +159,7 @@ def select_dropdown_row(tsv: str, chat_name: str, is_group: bool,
         pos = (round(origin[0] + (left + right) / (2 * scale)),
                round(origin[1] + (top + bottom) / (2 * scale)))
         matches.append(pos)
-    if len(matches) == 1:
-        return matches[0]
-    has_cjk_target = bool(re.search(r'[\u4e00-\u9fff]', chat_name))
-    has_clean_cjk_mismatch = any(len(re.findall(r'[\u4e00-\u9fff]', item)) >= 2 for item in allowed_labels)
-    if (not matches and allowed_section_bottom is not None and allowed_labels
-            and (EMOJI_CHAR_RE.search(chat_name) or (has_cjk_target and not has_clean_cjk_mismatch))):
-        # WeChat green search highlights on the selected gray row beside the avatar often
-        # OCR as non-CJK noise; click the first item under the verified allowed section
-        # and let _navigate's strict HEADER_BOX OCR check confirm exact target match.
-        return (origin[0] + 100, round(origin[1] + allowed_section_bottom / scale + 42))
-    return None
+    return matches[0] if len(matches) == 1 else None
 
 
 def _is_pending_transfer_orange(r: int, g: int, b: int) -> bool:
@@ -395,13 +385,14 @@ class GuiSender:
         self.clock = clock
         self.sleep = sleep
         self._lock = threading.Lock()
+        self._priority = GuiPriority(self._lock)
         self._sent: deque[float] = deque()
         self._window_id: str | None = None
         self._video_attempts = {}
 
     def load_video(self, chat_id, svr_id, probe, guard):
         """One attempt under the same lock as send and claim_transfer."""
-        if not self._lock.acquire(blocking=False):
+        if not self._priority.start_video():
             return False
         try:
             if __package__:
@@ -430,7 +421,7 @@ class GuiSender:
         except Exception:
             return False
         finally:
-            self._lock.release()
+            self._priority.end_video()
 
     def _run(self, args: list[str], **kwargs):
         kwargs.setdefault('timeout', 10)
@@ -480,6 +471,9 @@ class GuiSender:
         self._window_id = main['id']
 
     def _assert_active_window(self) -> None:
+        self._priority.check(self.clock())
+        if self._priority.group:
+            return self._priority.group.check_delivery()
         window_id = self._window_id
         if not window_id or not shutil.which('xdotool'):
             return
@@ -513,7 +507,12 @@ class GuiSender:
                   capture_output=True)
 
     def _key(self, key: str) -> None:
-        self._run(['xdotool', 'key', '--clearmodifiers', key], capture_output=True)
+        timeout = 10
+        if self._priority.deadline is not None:
+            now = self.clock()
+            self._priority.check(now)
+            timeout = min(2, self._priority.deadline - now)
+        self._run(['xdotool', 'key', '--clearmodifiers', key], capture_output=True, timeout=timeout)
 
     def _ocr(self, box: tuple[int, int, int, int], tsv: bool = False) -> str:
         from PIL import Image, ImageEnhance, ImageGrab
@@ -729,6 +728,14 @@ class GuiSender:
         self._click(560, 118)
 
     def _navigate(self, chat_name: str, is_group: bool) -> str:
+        if self._priority.group_id:
+            if __package__:
+                from .group_navigation import GroupNavigation
+            else:
+                from group_navigation import GroupNavigation
+            self._priority.group = GroupNavigation(
+                self, self._priority.group_id, chat_name, self._priority.deadline)
+            return self._priority.group.navigate_group()
         self._prepare_window()
         header = self._ocr(HEADER_BOX)
         if _headers_match(header, chat_name, is_group):
@@ -743,13 +750,13 @@ class GuiSender:
                                        origin=(DROPDOWN_BOX[0], DROPDOWN_BOX[1]), scale=3.0)
         if position is None:
             self._dismiss_search()
-            raise RuntimeError(f'No unique matching search result for {chat_name}')
+            raise RuntimeError('No unique matching search result')
         self._click(*position)
         self.sleep(0.5)
         header = self._ocr(HEADER_BOX)
         if not _headers_match(header, chat_name, is_group):
             self._dismiss_search()
-            raise RuntimeError(f'Header mismatch: expected {chat_name}, got {header}')
+            raise RuntimeError('Header mismatch')
         return header
 
     def _rate_guard(self, *, sticker: bool = False) -> None:
@@ -810,6 +817,7 @@ class GuiSender:
         return path
 
     def send(self, request: dict, dry_run: bool = True) -> dict:
+        started = self.clock()
         try:
             chat_id = request.get('chatId')
             chat_name = request.get('chatName')
@@ -850,10 +858,14 @@ class GuiSender:
                 return {'ok': True, 'dryRun': True, 'verifiedHeader': chat['chatName'],
                         'confirmedInDb': False}
             sticker = image_path is not None and as_sticker
-            if not self._lock.acquire(timeout=0.0 if sticker else 5.0):
+            # Reserve time for confirmation inside the client's 45 s timeout.
+            deadline = started + (38 if has_text else 29)
+            if not self._priority.start_send(sticker, deadline - self.clock() - 3):
                 return {'ok': False, 'code': 'sender_busy',
                         'error': 'GUI sender is busy', 'retryAfterSec': 1}
             try:
+                self._priority.deadline = deadline
+                self._priority.check(self.clock())
                 if self.list_chats is not None:
                     if any(c['chatId'] != chat_id
                            and _headers_match(c['chatName'], chat_name, is_group)
@@ -898,8 +910,14 @@ class GuiSender:
                             if not has_text:
                                 return {'ok': False, 'code': 'send_unconfirmed',
                                         'error': 'Cannot snapshot outgoing WeChat media'}
+                    self._priority.check(self.clock())
+                    if is_group:
+                        self._priority.group_id = chat_id
                     header = self._navigate(chat_name, is_group)
-                    self._click(740, 625)
+                    if self._priority.group:
+                        self._priority.group.focus_editor()
+                    else:
+                        self._click(740, 625)
                     if uri_file is not None:
                         self._clipboard_uri(uri_file)
                     elif png is not None:
@@ -909,6 +927,7 @@ class GuiSender:
                     self._assert_active_window()
                     if os.environ.get('WECHAT_CLEAR_INPUT') == '1':
                         self._key('ctrl+a')
+                        self._assert_active_window()
                         self._key('BackSpace')
                         self._assert_active_window()
                     self._key('ctrl+v')
@@ -957,7 +976,7 @@ class GuiSender:
                         'error': 'Media delivery not confirmed in WeChat DB'}
             finally:
                 self._window_id = None
-                self._lock.release()
+                self._priority.end_send()
         except SendRateLimit as exc:
             return {'ok': False, 'code': 'rate_limited', 'error': str(exc),
                     'retryAfterSec': exc.retry_after_sec}

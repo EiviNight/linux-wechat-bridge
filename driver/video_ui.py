@@ -79,6 +79,19 @@ def caret_visible(first, frame, bounds, *, top=0):
     return new < old
 
 
+def emoji_title(expected, actual):
+    """Require one substituted glyph in place and every literal character."""
+    emoji, = gui.EMOJI_CHAR_RE.finditer(expected)
+    require(len(emoji[0]) == 1 and unicodedata.category(emoji[0]) == 'So')
+    left, right = expected[:emoji.start()], expected[emoji.end():]
+    plain = left + right
+    require(len(plain) >= 2 and plain.isalnum())
+    require(re.fullmatch(re.escape(left) + r'[^()]' + re.escape(right), actual))
+    glyph = actual[emoji.start()]
+    require(glyph != '\ufffd' and unicodedata.category(glyph)[0] in 'LNPS')
+    return plain
+
+
 def unique_chat(chats, header, *, leaving_for_private=False):
     # Count all fuzzy collisions. Only a departing group can use the exception.
     found, = [c for c in chats if gui._headers_match(header, c[1], c[2])]
@@ -90,24 +103,17 @@ def unique_chat(chats, header, *, leaving_for_private=False):
     expected = gui._compact_header(name)
     if gui._target_header(header, name, group) != expected:
         require(leaving_for_private and group)
-        emoji, = gui.EMOJI_CHAR_RE.finditer(expected)
-        require(len(emoji[0]) == 1 and unicodedata.category(emoji[0]) == 'So')
-        left, right = expected[:emoji.start()], expected[emoji.end():]
-        plain = left + right
-        require(len(plain) >= 2 and plain.isalnum())
         actual = gui._compact_header(header)
-        require(re.fullmatch(re.escape(left) + r'[^()]' + re.escape(right) +
-                             r'\([1-9][0-9]*\)', actual))
-        glyph = actual[emoji.start()]
-        require(glyph != '\ufffd' and unicodedata.category(glyph)[0] in 'LNPS')
+        count = re.search(r'\([1-9][0-9]*\)\Z', actual)
+        require(count)
+        plain = emoji_title(expected, actual[:count.start()])
         require(sum(gui.EMOJI_CHAR_RE.sub('', gui.normalize_header(c[1])) == plain
                     for c in chats) == 1)
     return found
 
 
-def exact_row(tsv, name, group):
-    # The sender may guess the first result on noisy CJK. Require an actual
-    # exact text line at the selected centre, in a contact/group section.
+def exact_row(tsv, name, group, *, match=None):
+    # Require an actual text line at the selected centre, in the right section.
     left, top, right, bottom = gui.DROPDOWN_BOX
     point = gui.select_dropdown_row(tsv, name, group, origin=(left, top), scale=3)
     require(point and 305 <= point[0] < 480 and top+12 <= point[1] < bottom-12)
@@ -130,7 +136,9 @@ def exact_row(tsv, name, group):
         if section not in ({'群聊'} if group else {'联系人', '最常使用'}):
             continue
         text = [w for w in words if w[0] >= 180]
-        if gui._target_header(''.join(w[4] for w in text), name, group) == gui._compact_header(name):
+        title = ''.join(w[4] for w in text)
+        if (match(title) if match else
+                gui._target_header(title, name, group) == gui._compact_header(name)):
             hits.append((round(left+(text[0][0]+max(w[2] for w in text))/6),
                          round(top+(min(w[1] for w in text)+max(w[3] for w in text))/6)))
     require(hits == [point])
@@ -148,7 +156,7 @@ def avatar_aligned(frame, cy):
             and ink.histogram()[255] >= 140)
 
 
-def sidebar_row(frame, tsv, name):
+def sidebar_row(frame, tsv, name, *, verify_clock=None):
     # Keep fractional screen coordinates until the final click. OCR line IDs
     # can split a suffix, or merge the time with a name or a nearby preview.
     words = []
@@ -176,6 +184,7 @@ def sidebar_row(frame, tsv, name):
         return None, 'geometry'
     if not avatar_aligned(frame, cy):
         return None, 'avatar'
+    clipped_prefix = None
     for centre in ROW_CENTRES:
         line = sorted(w for w in words if w[1] < centre+4 and w[3] > centre-21)
         if centre != cy:
@@ -185,10 +194,18 @@ def sidebar_row(frame, tsv, name):
         for word in line:
             if word == hit:
                 continue
-            l, t, _, bottom, text, _ = word
-            if not (l >= 449 and cy-16 <= t and bottom <= cy and bottom-t <= 11
-                    and re.fullmatch(r'[0-9:：]+', text)):
+            l, t, right, bottom, text, _ = word
+            if not (l >= 449 and cy-16 <= t and bottom <= cy and bottom-t <= 11):
                 return None, 'extra_word'
+            if re.fullmatch(r'[0-9:：]+', text):
+                continue
+            # Only the last digit of a single clock touching the crop edge
+            # may have turned into punctuation. Defer OCR until all checks pass.
+            if (len(line) != 2 or round(3*right) != 3*SIDEBAR[2] or right-l < 18
+                    or not re.fullmatch(r'(?:[01][0-9]|2[0-3])[:：][0-5].', text)
+                    or unicodedata.category(text[-1]) != 'Po'):
+                return None, 'extra_word'
+            clipped_prefix = text[:-1].replace('：', ':')
 
     # Reject ink OCR omitted (prefix, suffix, ellipsis). The whole title
     # must fit, with a blank gap before the small right-aligned clock.
@@ -203,13 +220,28 @@ def sidebar_row(frame, tsv, name):
     # Compare in integer TSV units: two pixels are exactly six thirds.
     if not bounds or any(abs(3*a-round(3*b)) > 6 for a, b in zip(bounds, expected)):
         return None, 'incomplete'
+    if clipped_prefix and (verify_clock is None or not verify_clock(cy, clipped_prefix)):
+        return None, 'extra_word'
     return (round((x+r)/2), round((y+b)/2), cy), None
 
 
 class SidebarDeparture:
     """One source-only comparison policy, discarded after sidebar selection."""
-    def __init__(self, first, second):
-        self.changed, self.anchor = self._measure(first, second)
+    def __init__(self, first, second, *, allow_block=False):
+        blink, diff = self._measure(first, second)
+        bounds = diff.crop(MAIN_BOX).getbbox()
+        self.changed = blink or bounds is not None
+        self.block = bool(allow_block and bounds and bounds[3]-bounds[1] >= 32)
+        if self.block:
+            # Use the entire display for this exception, including the first
+            # pair. Stay clear of the avatar columns, toolbar and scroll bar.
+            self.anchor = diff.getbbox()
+            x, y, right, bottom = self.anchor
+            l, t, r, b = gui.CHAT_MSG_BOX
+            require(l+48 <= x and right <= r-48 and t+48 <= y and bottom <= b-48
+                    and 32 <= right-x < 160 and 32 <= bottom-y < 160)
+        else:
+            self.anchor = self._strip(bounds)
         self.span = self.anchor
 
     @staticmethod
@@ -223,18 +255,26 @@ class SidebarDeparture:
             require({im.crop(SOURCE_CARET).tobytes() for im in (first, second)}
                     == SOURCE_CARET_STATES)
             diff.paste((0, 0, 0), SOURCE_CARET)
-        bounds = diff.crop(MAIN_BOX).getbbox()
+        return blink, diff
+
+    @staticmethod
+    def _strip(bounds):
         if not bounds:
-            return blink, None
+            return None
         x, y, right, bottom = bounds
         l, t, r, b = gui.CHAT_MSG_BOX
         require(l+8 <= MAIN_BOX[0]+x and MAIN_BOX[0]+right <= r-8 and
                 t+8 <= MAIN_BOX[1]+y and MAIN_BOX[1]+bottom <= b-8 and
                 right-x < 160 and bottom-y < 12)
-        return True, bounds
+        return bounds
 
-    def check(self, first, second, cy=None):
-        _, bounds = self._measure(first, second, cy)
+    def check(self, first, second, cy=None, *, confirming=False):
+        _, diff = self._measure(first, second, cy)
+        if self.block:
+            bounds = diff.getbbox()
+            require(bounds == self.anchor or (not confirming and bounds is None))
+            return
+        bounds = self._strip(diff.crop(MAIN_BOX).getbbox())
         if bounds is None:
             return
         # Only a strip observed before navigation may move. Bound the full
@@ -293,6 +333,8 @@ class VideoUI:
         self.pinned = None
         self.results = None
         self.query_views = []
+        self.return_safe = False
+        self.confirmed_video = None
 
     def remaining(self):
         remaining = self.deadline-self.gui.clock()
@@ -371,7 +413,7 @@ class VideoUI:
         self.verify(win)
         frame = ImageGrab.grab(xdisplay=self.gui.env['DISPLAY'])
         require(frame.size == (1280, 800))
-        frame = frame.convert('RGB')
+        frame = self.visible_frame(frame.convert('RGB'))
         if self.pinned and win == self.main:
             require(frame.crop(gui.HEADER_BOX).tobytes() == self.pinned)
         if self.results is not None:
@@ -391,12 +433,17 @@ class VideoUI:
                 self.query_views.append(query)
         return frame
 
+    def visible_frame(self, frame):
+        return frame
+
     def ocr(self, frame, box):
         crop = frame.crop(box)
         return self.gui._ocr_image(crop.resize((crop.width*2, crop.height*2)),
                                    psm='7', timeout=min(2.5, self.remaining()))
 
     def active(self):
+        # Once a query was entered, finish checking the result before yielding.
+        require(self.results is not None or not self.gui._priority.pending())
         require(self.guard() and self.remaining() > 1 and self.probe() == self.initial)
 
     def check_route(self):
@@ -425,7 +472,7 @@ class VideoUI:
 
     def before_input(self, win, frame, box, point=None, *, caret_off=None, departure=None):
         expected = frame.crop(box).tobytes()
-        for _ in range(7):
+        for attempt in range(7):
             if self.route:
                 self.check_route()
             else:
@@ -435,7 +482,15 @@ class VideoUI:
             views = len(self.query_views)
             fresh = self.screen(win)
             if departure is not None:
-                departure.check(frame, fresh)
+                # Confirm three consecutive nonempty differences (four
+                # frames) before moving. Repeat all guards for the last pair.
+                confirming = departure.block and point is None
+                departure.check(frame, fresh, confirming=confirming)
+                if confirming and attempt == 0:
+                    require(self.mouse()[0] == self.cursor)
+                    frame = fresh
+                    self.gui.sleep(.12)
+                    continue
                 break
             pixels = fresh.crop(box).tobytes()
             if pixels == caret_off:
@@ -454,11 +509,12 @@ class VideoUI:
             require(self.mouse()[0] == self.cursor)
         self.verify(win)
         require(self.remaining() > 1)
+        return fresh
 
     def check_query(self, frame):
         require(gui._compact_header(self.ocr(frame, SEARCH)) == gui._compact_header(self.route[1][1]))
 
-    def dropdown(self, frame):
+    def dropdown(self, frame, *, match=None):
         # Same contrast boost and scale as GuiSender._ocr, on the verified
         # frame via stdin, without unbounded commands or temporary files.
         name, group = self.route[1][1:]
@@ -474,7 +530,7 @@ class VideoUI:
         result = self.gui._run(['tesseract', 'stdin', 'stdout', '-l', 'chi_sim+eng',
                                 '--psm', '6', 'tsv'], input=buf.getvalue(),
                                capture_output=True, timeout=min(3, self.remaining()))
-        return exact_row(result.stdout.decode('utf-8'), name, group)
+        return exact_row(result.stdout.decode('utf-8'), name, group, match=match)
 
     def focused_search(self):
         # Require a blinking insertion caret inside the empty search field.
@@ -498,10 +554,28 @@ class VideoUI:
     def read_sidebar(self, frame):
         buf = io.BytesIO()
         frame.crop(SIDEBAR).resize((528, 1746)).save(buf, format='PNG')
+        # Share the original per-frame OCR budget with any clock checks.
+        deadline = min(self.deadline, self.gui.clock()+3)
         result = self.gui._run(['tesseract', 'stdin', 'stdout', '-l', 'chi_sim+eng',
                                 '--psm', '6', 'tsv'], input=buf.getvalue(),
                                capture_output=True, timeout=min(3, self.remaining()))
-        return sidebar_row(frame, result.stdout.decode('utf-8'), self.route[1][1])
+
+        def verify_clock(cy, prefix):
+            crop = frame.crop((449, cy-19, 488, cy+1))
+            readings = []
+            for scale in (3, 4):
+                image = crop.resize((crop.width*scale, crop.height*scale))
+                remaining = deadline-self.gui.clock()
+                require(remaining > 0)
+                value = self.gui._ocr_image(image, lang='eng', psm='7', timeout=min(1, remaining))
+                require(self.gui.clock() < deadline)
+                if not re.fullmatch(prefix + '[0-9]', value):
+                    return False
+                readings.append(value)
+            return readings[0] == readings[1]
+
+        return sidebar_row(frame, result.stdout.decode('utf-8'), self.route[1][1],
+                           verify_clock=verify_clock)
 
     def try_sidebar(self, first, second, chats, departure):
         _, name, group = self.route[1]
@@ -568,7 +642,9 @@ class VideoUI:
         require(self.ocr(second, gui.HEADER_BOX) == header_text)
         self.stage = Stage.SOURCE_MOTION
         # Keep checking for a late blink even if the first two frames match.
-        departure = SidebarDeparture(frame, second)
+        allow_block = (source[2] is True and group is False and
+                       re.search(r'\([1-9][0-9]*\)\Z', gui._compact_header(header_text)) is not None)
+        departure = SidebarDeparture(frame, second, allow_block=allow_block)
 
         def empty(screen):
             require(gui._compact_header(self.ocr(screen, SEARCH)) == '搜索')
@@ -578,9 +654,13 @@ class VideoUI:
             return
         self.stage = Stage.SOURCE_MOTION
         require(not departure.changed)
+        self.search(second, name, empty)
+
+    def search(self, second, name, empty, *, video=True):
         self.stage = Stage.SEARCH
         self.act(self.main, SEARCH_POINT, second, MAIN_BOX, hover=SEARCH, check=empty)
-        LOG.info('video navigation stage=search')
+        if video:
+            LOG.info('video navigation stage=search')
         self.stage = Stage.SEARCH_FOCUS
         focused, off = self.focused_search()
         self.before_input(self.main, focused, MAIN_BOX, SEARCH_POINT, caret_off=off)
@@ -603,7 +683,8 @@ class VideoUI:
                  hover=(245, point[1]-24, 540, point[1]+24), check=check_row)
         self.results = None
         self.query_views.clear()
-        LOG.info('video navigation stage=selected')
+        if video:
+            LOG.info('video navigation stage=selected')
         self.stage = Stage.HEADER
         self.gui.sleep(.5)
 
@@ -666,6 +747,7 @@ class VideoUI:
                 require(self.probe() == current)
             self.screen(self.main)
             require(self.guard() and self.remaining() > 0)
+            self.confirmed_video = current
             LOG.info('video navigation stage=cached')
             return None
         require(current == state == self.initial)
@@ -696,7 +778,9 @@ class VideoUI:
                     and sidebar_cy in ROW_CENTRES
                     and box == MAIN_BOX and win == self.main and not scroll and not hover)
         self.verify(win)
-        self.before_input(win, frame, box, departure=departure)
+        fresh = self.before_input(win, frame, box, departure=departure)
+        if departure is not None and departure.block:
+            frame = fresh
         require(self.guard(lambda: self.xdo('mousemove', str(x), str(y))))
         self.cursor = point
         if sidebar_cy is not None:
@@ -788,20 +872,32 @@ class VideoUI:
             last = None
             thumb_only = True
             for _ in range(12):
+                if self.gui._priority.pending():
+                    break
+                if self.return_safe:
+                    self.verify(child or win)
+                    if self.mouse()[0] != self.cursor:
+                        self.return_safe = False
                 if self.remaining() < 1.5 or not self.guard():
+                    self.return_safe = False
                     break
                 state = self.probe()
                 if not state:
+                    self.return_safe = False
                     break
                 if self.original(state):
                     thumb_only = False
                     if state == last:
                         ready = self.guard() and self.remaining() > 0
+                        if not ready:
+                            self.return_safe = False
                         if ready:
+                            self.confirmed_video = dict(state)
                             poll = 'original'
                         return ready
                     last = state
                 elif state != self.initial:
+                    self.return_safe = False
                     poll = 'changed'
                     break
                 else:
@@ -809,6 +905,8 @@ class VideoUI:
                 self.gui.sleep(.35)
             else:
                 poll = 'thumb_only' if thumb_only else 'changed'
+                if not thumb_only:
+                    self.return_safe = False
             return False
         finally:
             LOG.info('video play player=%s poll=%s', player, poll)
@@ -884,6 +982,13 @@ class VideoUI:
         ready = False
         try:
             ready = self._run(chat, matches, header, messages)
+            if self.return_safe and not self.gui._priority.pending():
+                if __package__:
+                    from .group_navigation import restore_group
+                else:
+                    from group_navigation import restore_group
+                restore_group(self)
+                ready = ready and self.guard() and self.gui.clock() < self.deadline
             return ready
         except Exception as exc:
             # Last local raise/call site, even when the callee is external.
@@ -925,6 +1030,8 @@ class VideoUI:
             require(len(windows) == 1 and header == gui.HEADER_BOX and messages == gui.CHAT_MSG_BOX)
             self.navigate(chat, frame, header_text)
             frame = self.after_switch(matches)
+            # Only a completed, double-verified group -> private transition.
+            self.return_safe = self.route[0][2] and not self.route[1][2]
             if frame is None:
                 return True
             strict = True

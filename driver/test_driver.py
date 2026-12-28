@@ -475,9 +475,10 @@ class NavigationTests(unittest.TestCase):
         self.assertEqual(select_dropdown_row(tsv, '测试', True), (280, 239))
         self.assertEqual(select_dropdown_row(tsv, '测试', False), (280, 199))
         self.assertIsNone(select_dropdown_row(tsv_lines(['搜索网络结果', '测试']), '测试', True))
-        # Emoji group name falls back to first row under verified 群聊 section when tofu garbles text
+        # A section heading alone never identifies the first result.
         emoji_pos = select_dropdown_row(tsv_lines(['群聊', 'garbled', '聊天记录', '测试']), '🌟测试', True)
-        self.assertIsNotNone(emoji_pos)
+        self.assertIsNone(emoji_pos)
+        self.assertIsNone(select_dropdown_row(tsv_lines(['群聊', 'garbled']), '测试', True))
         self.assertIsNone(select_dropdown_row(tsv_lines(['搜索网络结果', 'garbled']), '🌟测试', True))
 
     def test_dropdown_ambiguous_or_missing_is_rejected(self):
@@ -494,12 +495,15 @@ class NavigationTests(unittest.TestCase):
             key.assert_not_called()
 
     def test_mismatched_post_search_header_never_sends(self):
-        sender = GuiSender(lambda _: CHAT, sleep=lambda _: None)
+        # Exercise the legacy private search. Group delivery has its own
+        # foreground-only integration tests in tests/test_group_navigation.py.
+        private = dict(CHAT, isGroup=False)
+        sender = GuiSender(lambda _: private, sleep=lambda _: None)
         with patch.object(sender, '_prepare_window'), \
-                patch.object(sender, '_ocr', side_effect=['别的聊天', tsv_lines(['群聊', '测试']), '错误聊天']), \
+                patch.object(sender, '_ocr', side_effect=['别的聊天', tsv_lines(['联系人', '测试']), '错误聊天']), \
                 patch.object(sender, '_clipboard_text'), patch.object(sender, '_click'), \
                 patch.object(sender, '_key') as key:
-            result = sender.send(dict(CHAT, text='hello'), dry_run=False)
+            result = sender.send(dict(private, text='hello'), dry_run=False)
             self.assertFalse(result['ok'])
             self.assertIn('Header mismatch', result['error'])
             self.assertNotIn('Return', [call.args[0] for call in key.call_args_list])

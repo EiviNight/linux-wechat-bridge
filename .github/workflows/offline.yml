@@ -35,5 +35,6 @@ jobs:
           python3 -I -B -S tests/test_apply_video.py
           python3 -I -B -S tests/test_video.py
           python3 -I -B -X utf8 tests/test_video_ui.py
+          python3 -I -B -X utf8 tests/test_group_navigation.py
           python3 -I -B -X utf8 tests/test_linux_pair.py
           python3 -I -B -S tools/apply_video.py . --check | grep -Fx unchanged

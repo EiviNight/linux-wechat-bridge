@@ -1035,6 +1035,7 @@ class Sidebar(NavigationFixture):
     result = (335, 237)
     direct = [('1', result)]
     hit = ('Demo42', 305, 228, 60, 18, 92)
+    clipped = ('12:3。', 454, 232, 24, 8, 71)
 
     def setUp(self):
         super().setUp()
@@ -1086,11 +1087,92 @@ class Sidebar(NavigationFixture):
                 self.assertEqual(im.mode, 'RGB')
                 self.assertEqual(im.copy(), self.frame.crop((302, 142, 478, 724)).resize((528, 1746)))
             self.scan_hook()
-            rows = ''.join(f'5\t1\t1\t1\t{i}\t1\t{(x-302)*3}\t{(y-142)*3}\t'
-                           f'{w*3}\t{h*3}\t{conf}\t{text}\n'
+            rows = ''.join(f'5\t1\t1\t1\t{i}\t1\t{(x-302)*3}\t{round((y-142)*3)}\t'
+                           f'{w*3}\t{round(h*3)}\t{conf}\t{text}\n'
                            for i, (text, x, y, w, h, conf) in enumerate(self.words, 1))
             return Mock(stdout=search_tsv()+rows.encode())
         return super().command(args, **kwargs)
+
+    def clock_ocr(self, values):
+        self.words[1] = (self.target, 305, 142+257/3, 60, 55/3, 92)
+        self.words[2] = self.clipped
+        self.clock_calls = []
+        readings = iter(values)
+
+        def ocr(im, **kwargs):
+            if kwargs.get('lang') != 'eng':
+                return self.ocr(im, **kwargs)
+            scale = (3, 4)[len(self.clock_calls) % 2]
+            self.assertEqual(kwargs['psm'], '7')
+            self.assertEqual(im.mode, 'RGB')
+            self.assertEqual(im, self.frame.crop((449, 226, 488, 246)).resize((39*scale, 20*scale)))
+            self.clock_calls.append((self.scans, scale, kwargs['timeout']))
+            return next(readings)
+        self.sender._ocr_image = ocr
+
+    def test_clipped_clock_checked_on_each_frame(self):
+        self.emoji_source()
+        self.clock_ocr(['12:34']*6)
+        self.hook = lambda: setattr(self, 'state', self.original.copy())
+        self.assertTrue(self.load())
+        self.assertEqual(self.clock_calls, [(n, s, 1) for n in (1, 2, 3) for s in (3, 4)])
+        self.assertEqual(self.actions, self.direct)
+
+    def test_clipped_clock_hover_disagreement_stops_click(self):
+        self.clock_ocr(['12:34']*5 + ['12:35'])
+        self.assert_failed('sidebar_hover')
+        self.assertEqual(self.moves, [self.result])
+        self.assertEqual(self.actions, [])
+
+    def test_clock_ocr_requires_only_one_clipped_word_and_complete_title(self):
+        ui = video_ui.VideoUI(self.sender, None, None, self.now+25)
+        ui.route = None, video_ui.label(self.chat)
+        self.sender._ocr_image = Mock(return_value='12:34')
+        for word in [('12:3.', 454, 232, 23, 8, 71), ('12:3.', 448, 232, 30, 8, 71),
+                     ('12:3.', 454, 228, 24, 8, 71), ('12:3.', 454, 235, 24, 11, 71),
+                     ('12:3.', 454, 232, 24, 12, 71), ('12:3.', 472, 232, 6, 8, 71),
+                     *((text, *self.clipped[1:]) for text in
+                       ('12:3X', '12.3.', '12:3..', '24:3.', '12:6.', '...', 'Other'))]:
+            with self.subTest(word=word):
+                self.words = [self.hit, word]
+                self.assertEqual(ui.read_sidebar(self.frame), (None, 'extra_word'))
+        for extra in [('1', 449, 232, 4, 8, 90), ('X', 370, 228, 8, 18, 90), self.clipped]:
+            self.words = [self.hit, self.clipped, extra]
+            self.assertEqual(ui.read_sidebar(self.frame), (None, 'extra_word'))
+        self.words = [self.hit, self.clipped, ('Demo', 305, 297, 40, 17, 99),
+                      ('42', 345, 297, 20, 17, 99)]
+        self.assertEqual(ui.read_sidebar(self.frame), (None, 'ambiguous'))
+        self.words = [self.hit, ('12:34', *self.clipped[1:])]
+        self.assertEqual(ui.read_sidebar(self.frame), ((335, 237, 245), None))
+        self.words = [self.hit, self.clipped]
+        self.frame.putpixel((370, 235), (0, 0, 0))
+        self.assertEqual(ui.read_sidebar(self.frame), (None, 'incomplete'))
+        self.sender._ocr_image.assert_not_called()
+
+    def test_clock_requires_matching_valid_time_and_visible_prefix(self):
+        ui = video_ui.VideoUI(self.sender, None, None, self.now+25)
+        ui.route = None, video_ui.label(self.chat)
+        self.words = [self.hit, self.clipped]
+        for value in ('', '2:34', '24:34', '12:60', '12:3X', '12:３４', '12:34 X', '11:34'):
+            with self.subTest(value=value):
+                self.sender._ocr_image = Mock(return_value=value)
+                self.assertEqual(ui.read_sidebar(self.frame), (None, 'extra_word'))
+
+    def test_clock_shares_sidebar_and_total_deadlines(self):
+        for total, elapsed in [(25, 2.75), (.5, .25)]:
+            with self.subTest(total=total):
+                ui = video_ui.VideoUI(self.sender, None, None, self.now+total)
+                ui.route = None, video_ui.label(self.chat)
+                self.words = [self.hit, self.clipped]
+                self.scan_hook = lambda: self.wait(elapsed)
+                def slow(*args, **kwargs):
+                    self.wait(.25)
+                    return '12:34'
+                self.sender._ocr_image = Mock(side_effect=slow)
+                with self.assertRaises(RuntimeError):
+                    ui.read_sidebar(self.frame)
+                self.assertEqual(self.sender._ocr_image.call_count, 1)
+                self.assertEqual(self.sender._ocr_image.call_args.kwargs['timeout'], .25)
 
     def test_badge_and_fractional_title_bounds(self):
         frame = self.frame.copy()
@@ -1194,6 +1276,122 @@ class Sidebar(NavigationFixture):
 
     editor = (514, 595, 517, 617)
     on, off = (0, 195, 117), (250, 250, 250)
+    sticker = (567, 290, 670, 427)
+
+    def test_sticker_with_editor_blink_and_clipped_clock(self):
+        self.emoji_source()
+        self.clock_ocr(['12:34']*6)
+        self.motion = self.sticker
+        before_move = []
+        def sample(im, n):
+            if not self.moves:
+                before_move.append(n)
+            if not self.switched:
+                im.paste(self.on if n % 2 else self.off, self.editor)
+        self.sample = sample
+        self.assertTrue(self.load())
+        self.assertEqual(before_move, [1, 2, 3, 4])
+        self.assertEqual(self.clock_calls, [(n, s, 1) for n in (1, 2, 3) for s in (3, 4)])
+        self.assertEqual(self.actions, self.direct+[('1', (665, 230)), ('close', 3)])
+
+    def test_sticker_other_position_can_pause_after_confirmation(self):
+        self.motion = None
+        def sample(im, n):
+            if not self.switched:
+                im.paste((20*min(n, 4), 30, 40), (814, 220, 936, 321))
+        self.sample = sample
+        self.hook = lambda: setattr(self, 'state', self.original.copy())
+        self.assertTrue(self.load())
+        self.assertEqual(self.actions, self.direct)
+
+    def test_sticker_requires_group_to_private_and_visible_hit(self):
+        self.motion = self.sticker
+        for source, target, header in [(False, False, 'Prior'), (True, True, 'Prior(2)'),
+                                       (True, False, 'Prior'), (True, False, 'Prior(0)'),
+                                       (True, False, 'Prior(2)')]:
+            with self.subTest(source=source, target=target, header=header):
+                self.sender._video_attempts.clear()
+                self.source['isGroup'], self.chat['isGroup'] = source, target
+                self.header = header
+                self.words = [] if source and not target and header == 'Prior(2)' else [self.hit]
+                self.assertFalse(self.load())
+                self.assertEqual((self.moves, self.actions), ([], []))
+
+    def test_sticker_rejects_edges_controls_and_oversize(self):
+        for box in [(530, 260, 630, 360), (940, 260, 1040, 360),
+                    (600, 180, 700, 280), (600, 460, 700, 560),
+                    (600, 260, 760, 360), (600, 260, 700, 420),
+                    (600, 260, 620, 360)]:
+            with self.subTest(box=box):
+                self.sender._video_attempts.clear()
+                self.motion = box
+                self.assert_failed('source_motion')
+                self.assertEqual((self.moves, self.actions), ([], []))
+        self.sender._video_attempts.clear()
+        self.motion = (0, 0, 1280, 800)
+        self.assert_failed('source')  # The pinned header changes first.
+        self.assertEqual((self.moves, self.actions), ([], []))
+
+    def test_sticker_needs_consecutive_differences_before_move(self):
+        self.motion = self.sticker
+        for freeze in (3, 4):
+            with self.subTest(freeze=freeze):
+                self.sender._video_attempts.clear()
+                self.frames = 0
+                def sample(im, n):
+                    im.paste(self.on if n % 2 else self.off, self.editor)
+                    if n == freeze:
+                        im.paste('#eeeeee' if n == 3 else '#111111', self.sticker)
+                self.sample = sample
+                self.assert_failed('sidebar_move')
+                self.assertEqual((self.moves, self.actions), ([], []))
+
+    def test_sticker_never_expands_drifts_or_masks_other_changes(self):
+        self.motion = self.sticker
+        clean = self.frame.copy()
+        for fault, point, stage in [
+                (2, (30, 50), 'source_motion'), (3, (566, 290), 'sidebar_move'),
+                (4, (600, 427), 'sidebar_move'), (3, (515, 600), 'sidebar_move'),
+                (4, (510, 113), 'sidebar_move'), (4, (315, 118), 'sidebar_move'),
+                (5, (670, 326), 'sidebar_hover'), (5, (310, 233), 'sidebar_hover'),
+                (6, (880, 330), 'sidebar_hover'), (7, (566, 350), 'sidebar_click'),
+                (7, (30, 50), 'sidebar_click')]:
+            with self.subTest(fault=fault, point=point):
+                self.sender._video_attempts.clear()
+                self.frame, self.frames = clean.copy(), 0
+                self.moves.clear()
+                def sample(im, n):
+                    im.paste(self.on if n % 2 else self.off, self.editor)
+                    if n == fault:
+                        im.putpixel(point, (1, 2, 3))
+                self.sample = sample
+                self.assert_failed(stage)
+                self.assertEqual(self.moves, [] if fault <= 4 else [self.result])
+                self.assertEqual(self.actions, [])
+
+    def test_sticker_rechecks_pointer_during_confirmation(self):
+        self.motion = self.sticker
+        def sample(im, n):
+            if n == 3:
+                self.pos = (600, 360)
+        self.sample = sample
+        self.assert_failed('sidebar_move')
+        self.assertEqual((self.moves, self.actions), ([], []))
+
+    def test_sticker_does_not_relax_target_or_play(self):
+        self.motion = self.sticker
+        self.target_motion = True
+        self.assert_failed('cover')
+        self.assertEqual(self.actions, self.direct)
+
+    def test_sticker_reappearing_at_play_blocks_click(self):
+        self.motion = self.sticker
+        def sample(im, n):
+            if self.switched and self.pos == (665, 230):
+                im.paste('blue', self.sticker)
+        self.sample = sample
+        self.assert_failed('play')
+        self.assertEqual(self.actions, self.direct)
 
     def test_static_departure_late_editor_blink(self):
         self.motion = None
