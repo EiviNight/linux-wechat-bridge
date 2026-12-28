@@ -1,0 +1,16 @@
+{
+  "manifest_version": 2,
+  "id": "local.wechat-bridge",
+  "version": "0.1.0",
+  "name": "WeChat Bridge",
+  "description": "Linux 本机临时文本会话。在微信桥项目执行 node settings/server.mjs 打开桥侧设置，插件参数见 config.example.toml。",
+  "plugin_type": "adapter",
+  "author": { "name": "wechat-bridge", "url": "https://wechat-bridge.invalid" },
+  "urls": { "repository": "https://wechat-bridge.invalid/local" },
+  "license": "NOASSERTION",
+  "host_application": { "min_version": "1.5.0", "max_version": "1.5.0" },
+  "sdk": { "min_version": "2.24.0", "max_version": "2.99.99" },
+  "dependencies": [],
+  "capabilities": [],
+  "i18n": { "default_locale": "zh-CN", "supported_locales": ["zh-CN"] }
+}

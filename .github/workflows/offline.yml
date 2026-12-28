@@ -1,0 +1,39 @@
+name: Offline checks
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Prepare test dependencies
+        run: |
+          python3 -m venv .venv
+          .venv/bin/python -m pip install -r driver/requirements.txt
+          if ! command -v ffmpeg || ! command -v ffprobe; then
+            echo "::warning::FFmpeg tools missing; some media tests will skip"
+          fi
+      - name: Synthetic fixtures and loopback only
+        run: |
+          umask 077
+          . .venv/bin/activate
+          node --check settings/public/app.js
+          node demo.mjs
+          node bridge/scripts/start-smoke.mjs
+          node test.mjs
+          python3 -I -B -X utf8 driver/run_tests.py
+          python3 -I -B -S tests/test_apply_video.py
+          python3 -I -B -S tests/test_video.py
+          python3 -I -B -X utf8 tests/test_video_ui.py
+          python3 -I -B -X utf8 tests/test_linux_pair.py
+          python3 -I -B -S tools/apply_video.py . --check | grep -Fx unchanged

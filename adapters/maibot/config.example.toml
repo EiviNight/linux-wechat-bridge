@@ -1,0 +1,8 @@
+# 桥侧在微信桥项目根目录运行 node settings/server.mjs，选择 MaiBot。
+# socket_name、secret 分别对应 MAIBOT_SOCKET、MAIBOT_SECRET。
+[plugin]
+enabled = false
+config_version = "0.1.0"
+socket_name = "wechat-bridge-mai"
+secret = ""
+collect_ms = 1500

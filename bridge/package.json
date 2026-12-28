@@ -1,0 +1,14 @@
+{
+  "name": "wechat-bridge",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=22" },
+  "scripts": {
+    "start": "node ../start.mjs",
+    "settings": "node ../settings/server.mjs",
+    "driver": "node ../start-driver.mjs",
+    "demo": "node ../demo.mjs",
+    "test": "node ../test.mjs"
+  }
+}

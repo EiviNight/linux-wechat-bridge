@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>微信桥接 · 插件设置</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <a href="#content" class="skip">跳到设置内容</a>
+  <aside>
+    <div class="brand"><span class="logo" data-icon="chats"></span><div>微信桥接<small>WeChat Bridge</small></div></div>
+    <nav aria-label="设置分区"></nav>
+    <div class="local"><span data-icon="lock"></span><div>仅限本机访问<small>127.0.0.1</small></div></div>
+  </aside>
+  <div class="workspace">
+    <header><div class="row">
+      <div class="crumb"><span data-icon="settings"></span>插件设置<span data-icon="right"></span><b id="current">本机配置</b></div>
+      <div class="file"><span data-icon="file"></span><span id="file">.env</span>
+        <button id="reload" title="从磁盘重新读取配置" aria-label="重新读取配置" disabled data-icon="reload"></button>
+      </div>
+    </div></header>
+    <main id="content" tabindex="-1">
+      <div class="intro"><div><h1>插件设置</h1><p id="subtitle">正在读取本机配置…</p></div>
+        <button class="outline" id="check" disabled><span data-icon="checkFile"></span>校验配置</button>
+      </div>
+      <div id="notice" role="status" aria-live="polite"></div>
+      <div id="panel"></div>
+      <noscript>请启用 JavaScript 后重新打开本机设置入口。</noscript>
+    </main>
+    <footer><div class="row">
+      <div class="status"><span id="dirty" aria-live="polite">尚未读取</span><span class="restart">保存后需重启相关服务</span></div>
+      <div class="actions">
+        <button id="reset" class="outline" disabled><span data-icon="undo"></span>撤销更改</button>
+        <button id="save" class="primary" disabled><span data-icon="save"></span>保存设置</button>
+      </div>
+    </div></footer>
+  </div>
+</body>
+</html>

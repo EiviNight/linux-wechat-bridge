@@ -1,0 +1,29 @@
+# Pinned to deepseek-harness-sdk 0.3.0rc2, standalone sdk-minimal.
+- id: sandbox-policy
+  config:
+    mode: read-only
+- id: llm-deepseek
+  config:
+    baseURL: !!js process.env.DEEPSEEK_BASE_URL
+- id: llm-retry
+  disabled: true
+- id: session-title
+  disabled: true
+- id: working-directory-context
+  disabled: true
+- id: session-checkpoint-policy
+  disabled: true
+- id: persistent-bash
+  disabled: true
+- id: persistent-pwsh
+  disabled: true
+- id: terminal-bash
+  disabled: true
+- id: terminal-pwsh
+  disabled: true
+- id: pty
+  disabled: true
+- id: tool-fs
+  disabled: true
+- id: mcp-resources
+  disabled: true
